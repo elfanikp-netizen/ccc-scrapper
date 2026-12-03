@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from crawler import CCCCrawler, description_matches_target, market_data_matches_target, vendor_output_rows
+from crawler import CCCCrawler, description_matches_target, market_data_matches_target, vendor_output_rows, SafetyCrawlPolicy
 
 
 class DescriptionMatchingTests(unittest.TestCase):
@@ -59,6 +59,11 @@ class DescriptionMatchingTests(unittest.TestCase):
         self.assertNotIn("description_type", market[0])
         output = vendor_output_rows({"VIN": "VIN", "OEM": "123"}, {"market_data": market}, "iPart*")
         self.assertEqual(output[0]["Description"], "A/M: CAPA Bumper Assy; Rear")
+
+    def test_safety_crawl_default_pause_is_five_minutes(self):
+        policy = SafetyCrawlPolicy(enabled=True, pause_after=100, pause_seconds=300)
+        self.assertTrue(policy.should_pause(100))
+        self.assertFalse(policy.should_pause(99))
 
 
 if __name__ == "__main__":

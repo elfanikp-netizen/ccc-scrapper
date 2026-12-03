@@ -7,6 +7,7 @@ from collections import Counter, defaultdict, deque
 import json
 import logging
 import os
+import random
 import re
 import sys
 import tempfile
@@ -584,7 +585,9 @@ def run_vendor_mode(
     results: list[dict[str, Any]],
     output: Path,
     vendor_match: str,
+    safety: SafetyCrawlPolicy | None = None,
 ) -> list[dict[str, Any]]:
+    safety = safety or SafetyCrawlPolicy()
     complete_statuses = {"ok", "no market offers matched vendor criteria", "no sourceable parts available; skipped"}
     total = len(records)
     for index, record in enumerate(records, start=1):
@@ -601,6 +604,9 @@ def run_vendor_mode(
         results.extend(output_rows)
         save_results(output, results, VENDOR_OUTPUT_COLUMNS)
         log.info("Saved %d vendor result row(s) for input row %s", len(output_rows), record["_row"])
+        safety.random_delay()
+        completed_units = index
+        safety.pause(completed_units)
     return results
 
 
@@ -981,7 +987,7 @@ class CCCCrawler:
             self.open_part_type_catalog(record["Scenario"])
             _, categories = self.load_catalog_categories(record["Scenario"], lookup_label="scenario")
             if self._part_type_all_models:
-                self.apply_oem_catalog_filter("", open_estimate=False, model_scope="THIS MODEL w/ OPTIONS")
+                self.apply_oem_catalog_filter("", open_estimate=False, model_scope="ALL MODELS")
                 self._part_type_all_models = False
                 _, categories = self.load_catalog_categories(record["Scenario"], lookup_label="scenario")
             self.apply_oem_catalog_filter("", open_estimate=False, model_scope="ALL MODELS")
@@ -1082,1047 +1088,30 @@ class CCCCrawler:
         source_tag.click()
         return self.wait_for_vendor_inventory(), part_number, part_description
 
-    @staticmethod
-    def first_visible(locator: Locator) -> Locator | None:
-        for index in range(locator.count()):
-            candidate = locator.nth(index)
-            try:
-                if candidate.is_visible():
-                    return candidate
-            except Exception:
-                continue
-        return None
+    @dataclass
+    class SafetyCrawlPolicy:
+        enabled: bool = False
+        minimum_seconds: float = 3.0
+        maximum_seconds: float = 8.0
+        pause_after: int = 100
+        pause_seconds: int = 300
+        failure_limit: int = 3
 
-    def find_textbox(self, hints: tuple[str, ...]) -> Locator:
-        for hint in hints:
-            candidates = [
-                self.page.get_by_label(re.compile(hint, re.I)),
-                self.page.get_by_placeholder(re.compile(hint, re.I)),
-                self.page.locator(f'input[aria-label*="{hint}" i]'),
-                self.page.locator(f'input[name*="{hint}" i]'),
-            ]
-            for candidate in candidates:
-                visible = self.first_visible(candidate)
-                if visible is not None:
-                    return visible
-        visible_inputs = self.page.locator('input:visible:not([type="hidden"]):not([type="checkbox"])')
-        if visible_inputs.count() == 1:
-            return visible_inputs.first
-        raise RuntimeError(f"Could not identify a visible text box using hints: {hints}")
-
-    def click_text(self, label: str, *, exact: bool = True, timeout: int = 8000) -> None:
-        candidates = [
-            self.page.get_by_role("button", name=re.compile(re.escape(label), re.I)),
-            self.page.get_by_role("link", name=re.compile(re.escape(label), re.I)),
-            self.page.get_by_text(label, exact=exact),
-        ]
-        for candidate in candidates:
-            visible = self.first_visible(candidate)
-            if visible is not None:
-                try:
-                    visible.click(timeout=timeout)
-                    return
-                except Exception:
-                    continue
-        raise RuntimeError(f"Could not find clickable control: {label}")
-
-    def wait_for_textbox(self, hints: tuple[str, ...], timeout: int = 30000) -> Locator:
-        try:
-            self.page.wait_for_function(
-                """hints => [...document.querySelectorAll('input')].some(input => {
-                    if (!input.offsetWidth && !input.offsetHeight) return false;
-                    const text = [input.placeholder, input.getAttribute('aria-label'), input.name, input.id].join(' ');
-                    return hints.some(hint => new RegExp(hint, 'i').test(text));
-                })""",
-                list(hints),
-                timeout=timeout,
-            )
-        except PlaywrightTimeoutError:
-            pass
-        return self.find_textbox(hints)
-
-    def capture_failure(self, label: str) -> None:
-        safe_label = re.sub(r"[^A-Za-z0-9_-]+", "_", label)[:60]
-        try:
-            self.page.screenshot(path=self.artifacts / f"{safe_label}.png", full_page=True)
-            (self.artifacts / f"{safe_label}.txt").write_text(self.page.locator("body").inner_text()[:20000], encoding="utf-8")
-            log.error("Saved failure evidence under %s", self.artifacts)
-        except Exception as error:
-            log.error("Could not save failure evidence: %s", error)
-
-    def sign_in_if_needed(self) -> None:
-        self.checkpoint("Opening CCC and checking sign-in state")
-        self.page.goto(BASE_URL, wait_until="domcontentloaded")
-        login_button = self.page.get_by_role("button", name=re.compile("^Login$", re.I))
-        try:
-            login_button.wait_for(state="visible", timeout=15000)
-            self.checkpoint("CCCOne login landing page found; clicking Login")
-            login_button.click()
-        except PlaywrightTimeoutError:
-            log.info("CCCOne login landing button not shown; checking the current session page")
-
-        self.checkpoint(f"Identity page reached: {self.page.url}")
-        self.checkpoint("Waiting for the sign-in form or authenticated navigation to load")
-        try:
-            self.page.wait_for_function(
-                r"""() => {
-                    const visible = element => !!element && !!(element.offsetWidth || element.offsetHeight);
-                    const username = visible(document.querySelector('#idp-discovery-username, input[name="username"]'));
-                    const password = [...document.querySelectorAll('input[type="password"]')].some(visible);
-                    const body = (document.body?.innerText || '').toLowerCase();
-                    const authenticatedNavigation = (location.hostname === 'www.cccone.com' && !location.pathname.startsWith('/login/'))
-                        || (body.includes('workfiles') && !body.includes('sign in'));
-                    return username || password || authenticatedNavigation;
-                }""",
-                timeout=30000,
-            )
-        except PlaywrightTimeoutError as error:
-            self.capture_failure("ccc_entry_surface_not_loaded")
-            raise RuntimeError("CCC did not show a login form or authenticated navigation within 30 seconds") from error
-
-        password_box = self.page.locator('input[type="password"]:visible').first
-        if not password_box.count():
-            username_box = self.page.locator('#idp-discovery-username:visible, input[name="username"]:visible').first
-            if not username_box.count():
-                if self.page.url.startswith("https://www.cccone.com/") and "/login/" not in self.page.url:
-                    log.info("Authenticated CCCOne application route detected; skipping sign-in")
-                    return
-                raise RuntimeError("CCC loaded, but neither a username field nor authenticated application route was found")
-
-            username_box.fill(self.username)
-            for attempt in range(5):
-                if self.page.locator('input[type="password"]:visible').count():
-                    break
-                self.checkpoint(f"Advancing username sign-in step ({attempt + 1}/5)")
-                self.click_text("Next")
-                try:
-                    self.page.locator('input[type="password"]').wait_for(state="visible", timeout=8000)
-                except PlaywrightTimeoutError:
-                    continue
-            password_box = self.page.locator('input[type="password"]:visible').first
-        if not password_box.count():
-            raise RuntimeError("Password field did not appear after advancing the sign-in flow")
-        if password_box.count():
-            password_box.fill(self.password)
-            self.click_text("Sign in")
-            self.page.wait_for_load_state("domcontentloaded")
-            try:
-                self.page.locator('input[type="password"]:visible').wait_for(state="hidden", timeout=30000)
-            except PlaywrightTimeoutError:
-                log.warning("Password field remains visible; sign-in may require an additional prompt")
-        log.info("Sign-in flow completed or an existing session was detected")
-
-    def open_workfiles(self) -> None:
-        self.checkpoint("Opening CCCOne navigation menu")
-        self.page.get_by_role("button", name="Nav Menu").click()
-        workfiles = self.page.get_by_text("Workfiles", exact=True)
-        workfiles.first.wait_for(state="visible", timeout=15000)
-        workfiles.first.click()
-        self.page.wait_for_function(
-            """() => [...document.querySelectorAll('*')].filter(element => {
-                const rect = element.getBoundingClientRect();
-                return rect.width && rect.height && element.children.length === 0 && element.textContent.trim() === 'Workfiles';
-            }).length >= 2""",
-            timeout=10000,
-        )
-        self.page.get_by_text("Workfiles", exact=True).last.click()
-        self.page.wait_for_url("**/workfile-search/workfile", timeout=30000)
-        self.workfiles_url = self.page.url
-        self.checkpoint(f"Workfiles list opened: {self.workfiles_url}")
-
-    def open_new_workfile(self) -> None:
-        if not self.workfiles_url:
-            raise RuntimeError("Workfiles list URL is not initialized")
-
-        last_error: Exception | None = None
-        for attempt in range(1, 4):
-            try:
-                if attempt > 1:
-                    body_text = ""
-                    try:
-                        body_text = normalize(self.page.locator("body").inner_text())
-                    except PlaywrightError:
-                        pass
-                    if not body_text:
-                        log.warning("CCC workfiles page is blank; rebuilding the browser session (attempt %d/3)", attempt)
-                        self.sign_in_if_needed()
-                        self.workfiles_url = None
-                        self.open_workfiles()
-
-                if self.page.url != self.workfiles_url:
-                    self.page.goto(self.workfiles_url, wait_until="domcontentloaded")
-                else:
-                    current_url = self.page.url
-                    self.page.wait_for_load_state("domcontentloaded", timeout=15000)
-                    if self.page.url != current_url:
-                        self.page.goto(self.workfiles_url, wait_until="domcontentloaded")
-
-                self.dismiss_onboarding_guide()
-                control = self.page.get_by_text("New workfile", exact=True)
-                try:
-                    control.first.wait_for(state="visible", timeout=30000)
-                except PlaywrightTimeoutError:
-                    pass
-                visible_control = self.first_visible(control)
-                if visible_control is None:
-                    log.warning(
-                        "New workfile control not visible (attempt %d/3); reloading workfiles list",
-                        attempt,
-                    )
-                    self.page.goto(self.workfiles_url, wait_until="domcontentloaded", timeout=30000)
-                    try:
-                        self.page.wait_for_function(
-                            "() => document.body && document.body.innerText.trim().length > 100",
-                            timeout=30000,
-                        )
-                    except PlaywrightTimeoutError:
-                        pass
-                    self.page.wait_for_load_state("domcontentloaded", timeout=15000)
-                    self.dismiss_onboarding_guide()
-                    control = self.page.get_by_text("New workfile", exact=True)
-                    try:
-                        control.first.wait_for(state="visible", timeout=30000)
-                    except PlaywrightTimeoutError:
-                        pass
-                    visible_control = self.first_visible(control)
-                if visible_control is None:
-                    raise PlaywrightTimeoutError(
-                        'waiting for get_by_text("New workfile", exact=True)'
-                    )
-
-                self.checkpoint("Creating a new workfile for this input row")
-                visible_control.click(timeout=15000, no_wait_after=True)
-                try:
-                    self.page.wait_for_url("**/edit/contacts", wait_until="commit", timeout=45000)
-                    self.page.locator('a[aria-label="Vehicle"]').wait_for(state="visible", timeout=45000)
-                except PlaywrightTimeoutError as error:
-                    self.capture_failure("new_workfile_surface_not_loaded")
-                    raise RuntimeError(
-                        f"CCC did not finish opening the workfile Vehicle panel; current URL: {self.page.url}"
-                    ) from error
-                self.dismiss_jumpstart_prompt()
-                self._workfile_initialized = True
-                log.info("New workfile opened: %s", self.page.url)
+        def random_delay(self) -> None:
+            if not self.enabled:
                 return
-            except (PlaywrightError, RuntimeError) as error:
-                last_error = error
-                log.warning(
-                    "New workfile recovery attempt %d/3 failed: %s", attempt, str(error)
-                )
-                self.capture_failure(f"new_workfile_recovery_{attempt}")
-                try:
-                    self.page.goto(self.workfiles_url, wait_until="domcontentloaded", timeout=30000)
-                    self.page.wait_for_load_state("domcontentloaded", timeout=15000)
-                except PlaywrightError:
-                    pass
+            minimum = max(0.0, self.minimum_seconds)
+            maximum = max(minimum, self.maximum_seconds)
+            time.sleep(random.uniform(minimum, maximum))
 
-        assert last_error is not None
-        raise PlaywrightTimeoutError(
-            'New workfile control remained unavailable after 3 workfiles-list reloads'
-        ) from last_error
+        def should_pause(self, completed_units: int) -> bool:
+            return self.enabled and self.pause_after > 0 and completed_units > 0 and completed_units % self.pause_after == 0
 
-    def dismiss_jumpstart_prompt(self) -> None:
-        prompt = self.page.locator(".cdk-overlay-pane").filter(
-            has_text=re.compile(r"What would you like to do first\?", re.I)
-        ).last
-        if not prompt.count():
-            return
-        jumpstart = prompt.get_by_text("Jumpstart estimate", exact=True)
-        control = self.first_visible(jumpstart)
-        if control is None:
-            raise RuntimeError("CCC first-estimate prompt appeared without a Jumpstart estimate control")
-        self.checkpoint("CCC first-estimate prompt shown; choosing Jumpstart estimate")
-        control.click(timeout=10000)
-        prompt.wait_for(state="hidden", timeout=15000)
-
-    def dismiss_onboarding_guide(self) -> None:
-        guide = self.page.locator("#pendo-base")
-        if not guide.count():
-            return
-        maybe_later = guide.get_by_role("button", name=re.compile(r"^MAYBE LATER$", re.I))
-        control = self.first_visible(maybe_later)
-        if control is not None:
-            control.click(timeout=2000)
-
-    def return_to_workfiles(self) -> None:
-        if self.workfiles_url:
-            self.page.goto(self.workfiles_url, wait_until="domcontentloaded")
-
-    def enter_vehicle(self, vin: str) -> bool:
-        self._vehicle_details = {"Year": "", "Make": "", "Model": ""}
-        self.checkpoint(f"Vehicle: searching VIN {vin}")
-        self.dismiss_jumpstart_prompt()
-        self.page.locator('a[aria-label="Vehicle"]').click()
-        self.open_vehicle_selector()
-        vin_box = self.page.locator(".vin-input input.input-box:visible").last
-        vin_box.wait_for(state="visible", timeout=10000)
-        vin_box.fill(vin)
-        try:
-            self.page.wait_for_function(
-                """() => {
-                    const visible = element => {
-                        const rect = element.getBoundingClientRect();
-                        const style = getComputedStyle(element);
-                        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-                    };
-                    const text = document.body?.innerText || '';
-                    if (/Unable to decode\\. Please verify VIN or proceed\\./i.test(text)) return 'decode-warning';
-                    if ([...document.querySelectorAll('*')].some(element =>
-                        visible(element) && element.children.length === 0 && (element.textContent || '').trim() === 'Valid VIN'
-                    )) return 'valid';
-                    return false;
-                }""",
-                timeout=30000,
-            )
-        except PlaywrightTimeoutError as error:
-            raise RuntimeError(f"CCC did not validate or present a proceed option for VIN {vin}") from error
-        decode_warning = self.page.get_by_text(
-            re.compile(r"Unable to decode\. Please verify VIN or proceed\.", re.I)
-        ).first
-        if self.first_visible(decode_warning) is not None:
-            log.warning("CCC could not decode VIN %s but offers a proceed option; continuing", vin)
-        else:
-            self.checkpoint("CCC validated the VIN; advancing to model selection")
-        self.click_text("Next")
-        selection_state = self.resolve_vehicle_change_state(self.page.url)
-        if selection_state == "unknown-vehicle":
-            self.checkpoint(f"CCC could not identify VIN {vin}; manual vehicle details are required")
-            return False
-        while selection_state == "options":
-            options = self.page.locator('[role="option"]:visible')
-            option_texts = [options.nth(index).inner_text().strip() for index in range(options.count())]
-            selected_option = choose_vin_vehicle_option(vin, option_texts)
-            self.checkpoint(
-                f"Selecting CCC vehicle option {selected_option + 1}/{len(option_texts)} "
-                f"for VIN {vin}: {option_texts[selected_option]}"
-            )
-            options.nth(selected_option).click()
-            self.checkpoint("CCC vehicle model selected; advancing to Finish")
-            self.click_text("Next")
-            selection_state = self.resolve_vehicle_change_state(self.page.url)
-            if selection_state == "unknown-vehicle":
-                self.checkpoint(f"CCC could not identify VIN {vin}; manual vehicle details are required")
-                return False
-        if selection_state != "done":
-            raise FatalCrawlerError(f"Unexpected CCC vehicle selection state: {selection_state}")
-        self.checkpoint("CCC vehicle selection complete; clicking DONE")
-        self.finish_vehicle_selection()
-        self._vehicle_details = extract_vehicle_details(self.page.locator("body").inner_text())
-        selected_year = self._vehicle_details["Year"]
-        validate_selected_vehicle_year(vin, selected_year)
-        if self._vehicle_details["Year"]:
-            log.info(
-                "Selected vehicle: Year=%s Make=%s Model=%s",
-                self._vehicle_details["Year"],
-                self._vehicle_details["Make"],
-                self._vehicle_details["Model"],
-            )
-        log.info("Vehicle selected for VIN %s", vin)
-        return True
-
-    def resolve_vehicle_change_state(self, workfile_url: str) -> str:
-        try:
-            state = self.wait_for_vehicle_selection_state()
-        except PlaywrightError as error:
-            if self.page.is_closed() or "closed" in str(error).lower() or "target" in str(error).lower():
-                self.reopen_workfile_page(workfile_url)
-                state = self.wait_for_vehicle_selection_state()
-            else:
-                raise
-        while state == "change-confirmation":
-            self.confirm_change_vehicle()
-            try:
-                state = self.wait_for_vehicle_selection_state()
-            except PlaywrightError as error:
-                if self.page.is_closed() or "closed" in str(error).lower() or "target" in str(error).lower():
-                    self.reopen_workfile_page(workfile_url)
-                    state = self.wait_for_vehicle_selection_state()
-                else:
-                    raise
-        return state
-
-    def wait_for_vehicle_selection_state(self) -> str:
-        return self.page.wait_for_function(
-            """() => {
-                const visible = element => {
-                    const rect = element.getBoundingClientRect();
-                    const style = getComputedStyle(element);
-                    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-                };
-                const changeConfirmation = [...document.querySelectorAll('.cdk-overlay-pane')].some(pane =>
-                    visible(pane) && /Any estimate lines written will be erased[\\s\\S]*Change vehicle anyway\\?/i.test(pane.innerText || '')
-                );
-                if (changeConfirmation) return 'change-confirmation';
-                const text = document.body?.innerText || '';
-                if (/Unknown vehicle/i.test(text) && /Year\\*/i.test(text) && /Make\\*/i.test(text)) return 'unknown-vehicle';
-                const options = [...document.querySelectorAll('[role="option"]')].some(option =>
-                    visible(option) && (option.innerText || option.textContent || '').trim().length > 0
-                );
-                if (options) return 'options';
-                const finish = [...document.querySelectorAll('button')].some(button =>
-                    visible(button) && /^(?:DONE|FINISH)$/i.test((button.innerText || button.textContent || '').trim()) && !button.disabled
-                );
-                return finish ? 'done' : false;
-            }""",
-            timeout=60000,
-        ).json_value()
-
-    def confirm_change_vehicle(self) -> None:
-        try:
-            self.page.get_by_text(
-                re.compile(r"Any estimate lines written will be erased.*Change vehicle anyway\?", re.I | re.S)
-            ).wait_for(state="visible", timeout=15000)
-            prompt = self.page.locator(".cdk-overlay-pane").filter(
-                has_text=re.compile(r"Any estimate lines written will be erased.*Change vehicle anyway\?", re.I | re.S)
-            ).last
-            prompt.wait_for(state="visible", timeout=10000)
-            buttons = prompt.locator("button")
-            change_button = buttons.filter(has_text=re.compile(r"^\s*CHANGE VEHICLE\s*$", re.I)).last
-            change_button.wait_for(state="visible", timeout=10000)
-            self.checkpoint("CCC warned that changing vehicle erases estimate lines; clicking CHANGE VEHICLE as requested")
-            change_button.click(timeout=15000)
-            self.checkpoint("CCC CHANGE VEHICLE confirmation clicked")
-        except PlaywrightError as error:
-            raise FatalCrawlerError(f"CCC Change Vehicle confirmation could not complete: {error}") from error
-
-    def reopen_workfile_page(self, workfile_url: str) -> None:
-        self.checkpoint("CCC closed the workfile tab during vehicle change; reopening the same workfile")
-        pages = [page for page in self.context.pages if not page.is_closed()]
-        self.page = pages[-1] if pages else self.context.new_page()
-        if self.page.url != workfile_url:
-            self.page.goto(workfile_url, wait_until="domcontentloaded", timeout=60000)
-        try:
-            self.page.locator('a[aria-label="Vehicle"]').wait_for(state="visible", timeout=45000)
-        except PlaywrightTimeoutError as error:
-            raise RuntimeError("CCC did not restore the existing workfile after vehicle change") from error
-
-    def open_vehicle_selector(self) -> None:
-        self.page.wait_for_function(
-            """() => [...document.querySelectorAll('button')].some(button => {
-                const rect = button.getBoundingClientRect();
-                const style = getComputedStyle(button);
-                const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-                const label = (button.innerText || button.textContent || button.getAttribute('aria-label') || '').trim().toLowerCase();
-                return visible && (label === 'select vehicle' || label === 'change vehicle');
-            })""",
-            timeout=30000,
-        )
-        buttons = self.page.locator("button")
-        for index in range(buttons.count()):
-            button = buttons.nth(index)
-            label = normalize(button.inner_text() or button.get_attribute("aria-label") or "")
-            if button.is_visible() and label in {"select vehicle", "change vehicle"}:
-                self.checkpoint(f"Opening CCC vehicle selector with {label.title()}")
-                button.click(timeout=15000)
+        def pause(self, completed_units: int) -> None:
+            if not self.should_pause(completed_units):
                 return
-        raise RuntimeError("CCC Vehicle panel showed neither Select vehicle nor Change Vehicle")
-
-    def finish_vehicle_selection(self) -> None:
-        self.page.wait_for_function(
-            """() => [...document.querySelectorAll('button')].some(button => {
-                const rect = button.getBoundingClientRect();
-                const style = getComputedStyle(button);
-                const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-                const label = (button.innerText || button.textContent || '').trim();
-                return visible && /^(?:DONE|FINISH)$/i.test(label) && !button.disabled;
-            })""",
-            timeout=60000,
-        )
-        button_index = self.page.locator("button").evaluate_all(
-            """buttons => buttons.findIndex(button => {
-                const rect = button.getBoundingClientRect();
-                const style = getComputedStyle(button);
-                const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-                const label = (button.innerText || button.textContent || '').trim();
-                return visible && /^(?:DONE|FINISH)$/i.test(label) && !button.disabled;
-            })"""
-        )
-        if button_index < 0:
-            raise RuntimeError("CCC's visible DONE/FINISH button disappeared before it could be clicked")
-        self.page.locator("button").nth(button_index).click(timeout=15000)
-        self.page.wait_for_function(
-            """() => ![...document.querySelectorAll('button')].some(button => {
-                const rect = button.getBoundingClientRect();
-                const style = getComputedStyle(button);
-                const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-                const label = (button.innerText || button.textContent || '').trim();
-                return visible && /^(?:DONE|FINISH)$/i.test(label);
-            })""",
-            timeout=30000,
-        )
-        self.handle_vehicle_recall_prompts()
-
-    def handle_vehicle_recall_prompts(self) -> None:
-        recall_notice = self.page.get_by_text(re.compile("vehicle recall notice", re.I)).first
-        try:
-            recall_notice.wait_for(state="visible", timeout=RECALL_NOTICE_DETECT_TIMEOUT_MS)
-        except PlaywrightTimeoutError:
-            return
-
-        self.checkpoint("Vehicle recall notice shown; acknowledging with OK")
-        self.click_text("OK")
-
-        print_notice = self.page.get_by_text(re.compile("print recall notice", re.I)).first
-        try:
-            print_notice.wait_for(state="visible", timeout=10000)
-        except PlaywrightTimeoutError:
-            log.info("No print-recall prompt appeared after acknowledging the recall notice")
-            return
-
-        self.checkpoint("Print recall notice prompt shown; choosing No")
-        no_pattern = re.compile(r"^\s*NO\s*$", re.I)
-        no_control = self.page.locator(".cdk-overlay-pane .dialog-actions button").filter(has_text=no_pattern)
-        visible_control = self.first_visible(no_control)
-        if visible_control is None:
-            no_control = self.page.locator(".cdk-overlay-pane .dialog-actions").get_by_text(no_pattern)
-            visible_control = self.first_visible(no_control)
-        if visible_control is None:
-            self.capture_failure("print_recall_no_control_not_found")
-            raise RuntimeError("Print recall prompt appeared, but its No control was not found")
-        visible_control.click()
-        self.page.get_by_text(re.compile("Print recall notice", re.I)).wait_for(state="hidden", timeout=10000)
-
-    def open_part_results(
-        self,
-        oem: str,
-        attempted_catalog_parts: set[tuple[str, int]] | None = None,
-    ) -> int | None:
-        if attempted_catalog_parts is None:
-            attempted_catalog_parts = set()
-            self.no_sourceable_candidates = False
-        self.checkpoint(f"Estimate: searching OEM {oem}")
-        self.apply_oem_catalog_filter(oem)
-        categories, category_names = self.load_catalog_categories(oem)
-
-        parts = self.page.locator("app-part-selector-part-row:visible")
-        body_text = normalize(self.page.locator("body").inner_text())
-        not_found_error = catalog_not_found_error(body_text, oem, categories.count())
-        if not_found_error is not None:
-            raise not_found_error
-        selected_parts = False
-        selected_category_name = ""
-        scan_started_at = time.monotonic()
-        categories_checked = 0
-        subgroups_expanded = 0
-        pending_categories = deque(category_names)
-        checked_categories: set[str] = set()
-        while pending_categories:
-            self.check_catalog_scan_deadline(scan_started_at, oem)
-            category_name = pending_categories.popleft()
-            category_key = normalize(category_name)
-            if category_key in checked_categories:
-                continue
-            self.checkpoint(f"Checking catalog category {category_name.strip()}")
-            category_selected = self.select_catalog_category(category_name, oem)
-            checked_categories.add(category_key)
-            if not category_selected:
-                refreshed_names = categories.all_inner_texts()
-                pending_categories = remaining_catalog_categories(
-                    refreshed_names, checked_categories
-                )
-                continue
-            categories_checked += 1
-            selected_parts = self.wait_for_catalog_element(
-                parts, oem, f"checking catalog category {category_name.strip()}"
-            )
-            while True:
-                if selected_parts or parts.count():
-                    selected_parts = True
-                    break
-                subgroups = self.page.locator("button.subgroup-button:visible")
-                collapsed_subgroups = [
-                    subgroups.nth(index)
-                    for index in range(subgroups.count())
-                    if "expanded" not in (subgroups.nth(index).get_attribute("class") or "")
-                ]
-                if not collapsed_subgroups:
-                    break
-                self.check_catalog_scan_deadline(scan_started_at, oem)
-                self.checkpoint("Expanding a catalog subgroup")
-                collapsed_subgroups[0].click()
-                subgroups_expanded += 1
-                if self.wait_for_catalog_element(
-                    parts, oem, f"expanding a catalog subgroup for {category_name.strip()}"
-                ):
-                    selected_parts = True
-                    break
-            if selected_parts:
-                if any(
-                    (normalize(category_name), index) not in attempted_catalog_parts
-                    for index in range(parts.count())
-                ):
-                    selected_category_name = category_name
-                    break
-                selected_parts = False
-            selected_group = self.page.locator("button.selected-group-button:visible")
-            if selected_group.count():
-                selected_group.click(force=True)
-                try:
-                    state = self.page.wait_for_function(
-                        """() => {
-                            const visible = element => !!element && !!(element.offsetWidth || element.offsetHeight);
-                            if ([...document.querySelectorAll('button.group-list-item')].some(visible)) return 'categories';
-                            if (/No results found for search text:/i.test(document.body?.innerText || '')) return 'empty';
-                            return false;
-                        }""",
-                        timeout=10000,
-                    ).json_value()
-                except PlaywrightTimeoutError:
-                    state = None
-        self.checkpoint(
-            f"Catalog scan for OEM {oem}: checked {categories_checked} categories, "
-            f"expanded {subgroups_expanded} subgroups in "
-            f"{time.monotonic() - scan_started_at:.1f}s"
-        )
-        if not selected_parts or not parts.count():
-            if attempted_catalog_parts:
-                self.no_sourceable_candidates = True
-                return None
-            body_text = normalize(self.page.locator("body").inner_text())
-            not_found_error = catalog_not_found_error(body_text, oem)
-            if not_found_error is not None:
-                raise not_found_error
-            raise CatalogSearchTimeoutError(
-                f"CCC showed no part rows for OEM {oem} after checking all categories, "
-                "but did not confirm that no results were found; retry required"
-            )
-
-        candidate_limit = parts.count()
-        for part_index in range(candidate_limit):
-            candidate_key = (normalize(selected_category_name), part_index)
-            if candidate_key in attempted_catalog_parts:
-                continue
-            candidate = parts.nth(part_index)
-            if not candidate.count():
-                break
-            selected_text = catalog_part_description(candidate.inner_text())
-            self.checkpoint(f"Double-clicking catalog result {part_index + 1} for OEM {oem}")
-            try:
-                candidate.dblclick(timeout=15000)
-            except PlaywrightError:
-                if part_index + 1 >= candidate_limit:
-                    raise
-                continue
-            self.resolve_part_prompts()
-            price_prompt_acknowledged = self.dismiss_enter_part_price_prompt()
-            _, part_description = self.read_selected_part_properties(
-                selected_text, select_added_line=True
-            )
-            if price_prompt_acknowledged:
-                self.checkpoint(f"Opening Source parts after accepting the price prompt for OEM {oem}")
-                return self.open_sourced_parts_for_estimate_line(part_description)
-            body_text = normalize(self.page.locator("body").inner_text())
-            no_source_parts = bool(NO_SOURCE_PARTS_RE.search(body_text))
-            source_tab = self.page.locator("[role=tab].source-parts-tab")
-            if not source_tab.count() and no_source_parts:
-                log.info("Catalog part %s for OEM %s is non-sourceable; trying the next catalog match", part_index + 1, oem)
-                self.no_sourceable_candidates = True
-                attempted_catalog_parts.add(candidate_key)
-                return None
-            try:
-                source_tab.wait_for(state="visible", timeout=10000)
-            except PlaywrightTimeoutError:
-                if no_source_parts:
-                    log.info("Catalog part %s for OEM %s is non-sourceable; trying the next catalog match", part_index + 1, oem)
-                    self.no_sourceable_candidates = True
-                    attempted_catalog_parts.add(candidate_key)
-                    return None
-                if part_index + 1 < candidate_limit:
-                    attempted_catalog_parts.add(candidate_key)
-                    return None
-                raise RuntimeError(f"Part selection did not complete for OEM {oem}; Source parts tab never appeared") from None
-            try:
-                enabled = self.page.wait_for_function(
-                    """() => {
-                        const tab = document.querySelector('[role="tab"].source-parts-tab');
-                        if (!tab) return 'missing';
-                        return tab.getAttribute('aria-disabled') === 'false' ? 'enabled' : 'disabled';
-                    }""",
-                    timeout=30000,
-                ).json_value()
-            except PlaywrightTimeoutError:
-                enabled = "disabled-timeout"
-            if enabled != "enabled":
-                body_text = normalize(self.page.locator("body").inner_text())
-                if no_source_parts or NO_SOURCE_PARTS_RE.search(body_text):
-                    log.info("Catalog part %s for OEM %s has no sourceable estimate line; trying the next catalog match", part_index + 1, oem)
-                    self.no_sourceable_candidates = True
-                    attempted_catalog_parts.add(candidate_key)
-                    return None
-                if part_index + 1 < candidate_limit:
-                    attempted_catalog_parts.add(candidate_key)
-                    return None
-                log.warning("CCC Source parts tab is %s for OEM %s; retrying the estimate line", enabled, oem)
-                return self.retry_source_parts(oem, part_description)
-            source_tab.click()
-            source_row = self.page.locator("app-estimate-row").filter(
-                has_text=part_description
-            ).last
-            source_row.wait_for(state="visible", timeout=10000)
-            source_tag = source_row.get_by_role("button", name="Show sourced parts")
-            try:
-                source_tag.wait_for(state="visible", timeout=10000)
-            except PlaywrightTimeoutError as error:
-                body_text = normalize(self.page.locator("body").inner_text())
-                if NO_SOURCE_PARTS_RE.search(body_text):
-                    log.info("Catalog part %s for OEM %s has no sourceable estimate line; trying the next catalog match", part_index + 1, oem)
-                    self.no_sourceable_candidates = True
-                    attempted_catalog_parts.add(candidate_key)
-                    return None
-                if part_index + 1 < candidate_limit:
-                    attempted_catalog_parts.add(candidate_key)
-                    return None
-                raise RuntimeError(f"CCC added no sourceable estimate line for OEM {oem}") from error
-            source_tag.click()
-            result = self.wait_for_vendor_inventory()
-            if result is not None:
-                return result
-            if part_index + 1 < candidate_limit:
-                attempted_catalog_parts.add(candidate_key)
-                return None
-            return None
-
-        if attempted_catalog_parts:
-            self.no_sourceable_candidates = True
-        return None
-
-    def open_sourced_parts_for_estimate_line(self, part_description: str) -> int | None:
-        part_description = part_description.strip()
-        if not part_description:
-            raise RuntimeError("Selected estimate line has no description; refusing to source another part")
-        source_tab = self.page.locator("[role=tab].source-parts-tab")
-        source_tab.wait_for(state="visible", timeout=10000)
-        source_tab.click(timeout=10000)
-        source_row = self.page.locator("app-estimate-row").filter(
-            has_text=part_description
-        ).last
-        source_row.wait_for(state="visible", timeout=10000)
-        source_tag = source_row.get_by_role("button", name="Show sourced parts")
-        source_tag.wait_for(state="visible", timeout=10000)
-        source_tag.click(timeout=10000)
-        return self.wait_for_vendor_inventory()
-
-    def dismiss_enter_part_price_prompt(self) -> bool:
-        prompt = self.page.get_by_text(
-            re.compile(r"^\s*['\"“”‘’]?\s*Enter part price\.?\s*['\"“”‘’]?\s*$", re.I)
-        ).first
-        try:
-            prompt.wait_for(state="visible", timeout=1500)
-        except PlaywrightTimeoutError:
-            return False
-        dialog = self.page.locator(".cdk-overlay-pane").filter(has_text=re.compile(r"Enter part price", re.I)).last
-        ok_pattern = re.compile(r"^\s*OK\s*$", re.I)
-        prompt_container = prompt.locator("xpath=ancestor::*[.//button[normalize-space(.)='OK']][1]")
-        button = None
-        for candidate in (
-            dialog.get_by_role("button", name=ok_pattern),
-            dialog.get_by_text(ok_pattern),
-            prompt_container.get_by_role("button", name=ok_pattern),
-            prompt_container.get_by_text(ok_pattern),
-            self.page.get_by_role("button", name=ok_pattern),
-            self.page.get_by_text(ok_pattern),
-        ):
-            button = self.first_visible(candidate)
-            if button is not None:
-                break
-        if button is None:
-            self.capture_failure("enter_part_price_ok_not_found")
-            raise RuntimeError("CCC's Enter part price prompt appeared without a visible OK control")
-        self.checkpoint("CCC Enter part price prompt shown; acknowledging with OK")
-        button.click(timeout=10000)
-        prompt.wait_for(state="hidden", timeout=10000)
-        return True
-
-    def retry_source_parts(self, oem: str, part_description: str) -> int | None:
-        retry_button = self.first_visible(
-            self.page.get_by_role("button", name=re.compile(r"^\s*RETRY\s*$", re.I))
-        )
-        if retry_button is None:
-            raise RuntimeError(f"CCC kept Source parts disabled for OEM {oem}; retry button not found")
-        self.checkpoint(f"Retrying CCC source-parts preparation for OEM {oem}")
-        retry_button.click(timeout=10000)
-        try:
-            outcome = self.page.wait_for_function(
-                """() => {
-                    const visible = element => !!element && !!(element.offsetWidth || element.offsetHeight);
-                    if ([...document.querySelectorAll('.cdk-overlay-pane .table-row')].some(visible)) return 'offers';
-                    if ([...document.querySelectorAll('button')].some(button => visible(button) && /^\\s*RETRY\\s*$/i.test(button.innerText || ''))) return 'retry';
-                    const body = document.body?.innerText || '';
-                    if (/No part lines to source/i.test(body)) return 'no-source';
-                    const tab = document.querySelector('[role="tab"].source-parts-tab');
-                    if (tab && tab.getAttribute('aria-disabled') === 'false') return 'enabled';
-                    return false;
-                }""",
-                timeout=60000,
-            ).json_value()
-        except PlaywrightTimeoutError:
-            outcome = "timeout"
-        if outcome == "offers":
-            return 0
-        if outcome == "no-source":
-            return None
-        if outcome == "enabled":
-            return self.open_sourced_parts_for_estimate_line(part_description)
-        if outcome == "retry":
-            return None
-        raise RuntimeError(f"CCC Source parts preparation did not recover for OEM {oem} ({outcome})")
-
-    def wait_for_vendor_inventory(self) -> int | None:
-        retry_count = 0
-        self.vendor_search_retry_count = retry_count
-        retry_button = self.page.get_by_role("button", name=re.compile(r"retry|try again", re.I))
-
-        while True:
-            self.checkpoint("Waiting for CCC vendor inventory search")
-            try:
-                outcome = self.page.wait_for_function(
-                    """() => {
-                        const visible = element => !!element && !!(element.offsetWidth || element.offsetHeight);
-                        if ([...document.querySelectorAll('.cdk-overlay-pane .table-row')].some(visible)) return 'offers';
-                        if ([...document.querySelectorAll('button')].some(button => visible(button) && /retry|try again/i.test(button.innerText))) return 'retry';
-                        return false;
-                    }""",
-                    timeout=60000,
-                ).json_value()
-            except PlaywrightTimeoutError:
-                log.error("CCC vendor search produced no offers or Retry control within 60 seconds")
-                return None
-
-            if outcome == "offers":
-                self.page.evaluate("() => { window.__cccVendorInventoryStability = null; }")
-                try:
-                    self.page.wait_for_function(
-                        """() => {
-                            const visible = element => !!element && !!(element.offsetWidth || element.offsetHeight);
-                            const rows = [...document.querySelectorAll('.cdk-overlay-pane .table-row')].filter(visible);
-                            if (!rows.length) return false;
-                            const signature = rows.map(row => row.innerText).join('\\n');
-                            const now = performance.now();
-                            const previous = window.__cccVendorInventoryStability;
-                            if (!previous || previous.signature !== signature) {
-                                window.__cccVendorInventoryStability = { signature, startedAt: now };
-                                return false;
-                            }
-                            return now - previous.startedAt >= 1500;
-                        }""",
-                        timeout=8000,
-                        polling=250,
-                    )
-                except PlaywrightTimeoutError:
-                    log.warning("CCC vendor inventory kept changing; reading currently visible rows")
-                return retry_count
-            retry_control = self.first_visible(retry_button)
-            if retry_control is None:
-                log.error("CCC exposed a Retry outcome but its button was not accessible")
-                return None
-            if retry_count >= MAX_VENDOR_SEARCH_RETRIES:
-                log.error("CCC vendor search still has no offers after %d retries", retry_count)
-                return None
-
-            retry_count += 1
-            self.vendor_search_retry_count = retry_count
-            self.checkpoint(f"Retrying CCC vendor inventory search ({retry_count}/{MAX_VENDOR_SEARCH_RETRIES})")
-            retry_control.click()
-
-    def resolve_part_prompts(self) -> None:
-        for _ in range(4):
-            try:
-                self.page.wait_for_function(
-                    """() => {
-                        const text = (document.body?.innerText || '').toLowerCase();
-                        return (text.includes('part does not match') && (text.includes('model') || text.includes('engine') || text.includes('year')))
-                            || text.includes('refinish this part')
-                            || text.includes('select additional labor')
-                            || text.includes('removing duplicate part');
-                    }""",
-                    timeout=3000,
-                )
-            except PlaywrightTimeoutError:
-                return
-            prompt = normalize(self.page.locator("body").inner_text())
-            if MODEL_MISMATCH_RE.search(prompt):
-                mismatch_prompt = self.page.get_by_text(MODEL_MISMATCH_RE).last
-                prompt_container = mismatch_prompt.locator(
-                    "xpath=ancestor::*[.//button[normalize-space(.)='Yes']][1]"
-                )
-                yes_pattern = re.compile(r"^\s*YES\s*$", re.I)
-                yes_button = None
-                for candidate in (
-                    prompt_container.get_by_role("button", name=yes_pattern),
-                    prompt_container.get_by_text(yes_pattern),
-                    self.page.get_by_role("button", name=yes_pattern),
-                    self.page.get_by_text(yes_pattern),
-                ):
-                    yes_button = self.first_visible(candidate)
-                    if yes_button is not None:
-                        break
-                if yes_button is None:
-                    self.capture_failure("model_mismatch_yes_not_found")
-                    raise RuntimeError("CCC's model-mismatch prompt appeared without a visible Yes control")
-                yes_button.click(timeout=10000)
-                self.checkpoint("Accepted CCC model-mismatch confirmation for the selected part")
-                mismatch_prompt.wait_for(state="hidden", timeout=10000)
-            elif "refinish this part" in prompt:
-                self.page.get_by_role("button", name=re.compile("^No$", re.I)).last.click()
-                self.page.get_by_text(re.compile("Refinish this part", re.I)).wait_for(state="hidden", timeout=10000)
-            elif "select additional labor" in prompt:
-                self.page.get_by_role("button", name=re.compile("^OK$", re.I)).last.click()
-                self.page.get_by_text(re.compile("Select additional labor", re.I)).wait_for(state="hidden", timeout=10000)
-            elif "removing duplicate part" in prompt:
-                self.page.get_by_role("button", name=re.compile("^OK$", re.I)).last.click()
-                self.checkpoint("Acknowledged CCC duplicate-part notice")
-                self.page.get_by_text(re.compile("Removing duplicate part", re.I)).wait_for(state="hidden", timeout=10000)
-            else:
-                return
-
-    def read_vendor_inventory(self) -> tuple[list[PartOffer], list[dict[str, str]]]:
-        rows = self.page.locator(".cdk-overlay-pane .table-row").evaluate_all(
-            """rows => {
-                const fields = {
-                    description: 'description', vendor: 'vendor', partno: 'part-no',
-                    partnumber: 'part-no', delivery: 'delivery', extprice: 'ext-price',
-                    labor: 'labor', paint: 'paint', total: 'total', diff: 'diff', margin: 'margin'
-                };
-                const outputFields = [...new Set(Object.values(fields))];
-                const attributes = ['data-full-value', 'data-original-value', 'data-value', 'title', 'aria-label'];
-                return rows.map((row, rowIndex) => {
-                    const data = Object.fromEntries(outputFields.map(field => [field, '']));
-                    data.rowIndex = rowIndex;
-                    data.partNoCandidates = [];
-                    data.partNoTitle = '';
-                    data.vendorCandidates = [];
-                    data.vendorTitle = '';
-                    data.descriptionTitle = '';
-                    for (const cell of row.querySelectorAll('[class*="column-"]')) {
-                        const columnClass = [...cell.classList].find(name => name.startsWith('column-')) || '';
-                        const key = columnClass.slice(7).toLowerCase().replace(/[^a-z0-9]/g, '');
-                        const field = fields[key];
-                        if (!field) continue;
-                        let value = (cell.innerText || cell.textContent || '').trim();
-                        if (field === 'part-no') {
-                            data.partNoTitle = cell.querySelector('p[title]')?.getAttribute('title') || '';
-                            const candidates = [cell, ...cell.querySelectorAll('*')].flatMap(node =>
-                                attributes.map(name => node.getAttribute(name)).filter(candidate => candidate && candidate.trim())
-                            ).map(candidate => candidate.trim()).filter(candidate =>
-                                candidate.length > value.length
-                            );
-                            data.partNoCandidates = candidates;
-                        } else if (field === 'vendor') {
-                            data.vendorTitle = cell.querySelector('p[title], span[title]')?.getAttribute('title') || '';
-                            data.vendorCandidates = [cell, ...cell.querySelectorAll('*')].flatMap(node =>
-                                ['data-full-value', 'data-original-value', 'data-value', 'title']
-                                    .map(name => node.getAttribute(name)).filter(candidate => candidate && candidate.trim())
-                            ).map(candidate => candidate.trim());
-                        } else if (field === 'description') {
-                            data.descriptionTitle = cell.querySelector('p[title], span[title]')?.getAttribute('title') || '';
-                        }
-                        data[field] = value;
-                    }
-                    return data;
-                }).filter(data => Object.values(data).some(Boolean));
-            }"""
-        )
-        for row in rows:
-            row_index = row.pop("rowIndex", -1)
-            candidates = [row.pop("partNoTitle", ""), *row.pop("partNoCandidates", [])]
-            row["part-no"] = prefer_full_part_number(row.get("part-no", ""), candidates)
-            vendor_title = row.pop("vendorTitle", "")
-            vendor_candidates = row.pop("vendorCandidates", [])
-            row["vendor"] = prefer_full_part_number(row.get("vendor", ""), [vendor_title, *vendor_candidates])
-            description_title = row.pop("descriptionTitle", "")
-            row["description"] = prefer_cell_title(row.get("description", ""), description_title)
-            row["description_expand"] = ""
-            if row_index >= 0 and row["description"]:
-                try:
-                    grid_row = self.page.locator(".cdk-overlay-pane .table-row").nth(row_index)
-                    description_cell = grid_row.locator(".column-description").first
-                    detail = self.page.locator(".preview-section .display-text p:visible").last
-                    previous_detail = detail.inner_text().strip() if detail.count() else ""
-                    description_cell.click(timeout=5000)
-                    detail.wait_for(state="visible", timeout=5000)
-                    if previous_detail:
-                        try:
-                            self.page.wait_for_function(
-                                "previous => { const item = [...document.querySelectorAll('.preview-section .display-text p')].find(e => e.offsetWidth || e.offsetHeight); return item && item.innerText.trim() !== previous; }",
-                                arg=previous_detail,
-                                timeout=3000,
-                            )
-                        except PlaywrightTimeoutError:
-                            pass
-                    row["description_expand"] = detail.inner_text().strip()
-                except (PlaywrightError, PlaywrightTimeoutError):
-                    pass
-        market_data = sorted(rows, key=lambda item: normalize(item.get("description", "")))
-        offers = []
-        for row in market_data:
-            total = parse_price(row["ext-price"])
-            if row["description"] and row["vendor"] and total is not None:
-                offers.append(PartOffer(row["vendor"], row["description"], total))
-        if not offers:
-            raise RuntimeError("CCC vendor result grid contained no readable Vendor/Description/EXT. PRICE rows")
-        self.close_vendor_inventory()
-        return offers, market_data
-
-    def close_vendor_inventory(self) -> None:
-        self.checkpoint("Closing CCC vendor inventory with Done")
-        done = self.page.locator(".cdk-overlay-pane button").filter(
-            has_text=re.compile(r"^\s*DONE\s*$", re.I)
-        )
-        inventory_pane = done.first.locator(
-            "xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' cdk-overlay-pane ')]"
-        )
-        try:
-            done.first.wait_for(state="visible", timeout=10000)
-            done.first.click(timeout=10000)
-        except PlaywrightTimeoutError:
-            raise RuntimeError("CCC vendor inventory results loaded, but the modal Done button was not found") from None
-        inventory_pane.wait_for(state="hidden", timeout=15000)
-        self.checkpoint("CCC vendor inventory modal closed")
-
-    @staticmethod
-    def summarize(
-        vin: str,
-        oem: str,
-        offers: list[PartOffer],
-        description_target: str = TARGET_DESCRIPTION,
-        partslink: str = "",
-        part_description: str = "",
-    ) -> dict[str, Any]:
-        matching_offers = [
-            offer for offer in offers
-            if description_matches_target(offer.description, description_target)
-        ]
-        ipart = [offer for offer in matching_offers if normalize(offer.vendor) == normalize(IPART_VENDOR)]
-        ipart_available = bool(ipart)
-        sorted_all = sorted(matching_offers, key=lambda offer: offer.total)
-        lowest_overall = sorted_all[0] if sorted_all else None
-        second_lowest = sorted_all[1] if len(sorted_all) > 1 else None
-        ipart_lowest = min(ipart, key=lambda offer: offer.total) if ipart else None
-        return {
-            "VIN": vin,
-            "OEM": oem,
-            "Partslink": partslink,
-            "Part Description": part_description,
-            "Ipart listed on CCC": ipart_available,
-            "Ipart List Price CCC": ipart_lowest.total if ipart_lowest else None,
-            "Lowest CCC Price": lowest_overall.total if lowest_overall else None,
-            "Lowest CCC Supplier": lowest_overall.vendor if lowest_overall else None,
-            "Next Lowest CCC Price": second_lowest.total if second_lowest else None,
-            "Next Lowest CCC Supplier": second_lowest.vendor if second_lowest else None,
-            "Lowest CCC Price Supplier": lowest_overall.vendor if lowest_overall else None,
-            "Status": "OK" if matching_offers else f"No offers matching description: {description_target}",
-        }
-
-    def recover_closed_page(self) -> None:
-        if self.page.is_closed() is not True:
-            return
-        self.checkpoint("CCC browser tab closed; opening a new tab and restoring the session")
-        self.page = self.context.new_page()
-        self.page.route("**/*", block_nonessential_resources)
-        self.sign_in_if_needed()
-        self.context.storage_state(path=str(AUTH_STATE))
-        self.open_workfiles()
-        self._workfile_initialized = False
+            log.info("Safety Crawl pause: completed %d lookups; pausing %d seconds", completed_units, max(60, self.pause_seconds))
+            time.sleep(max(60, self.pause_seconds))
 
     def crawl_row(
         self,
@@ -2333,8 +1322,11 @@ def run_part_type_groups(
     results: list[dict[str, Any]],
     output: Path,
     target: str,
+    safety: SafetyCrawlPolicy | None = None,
 ) -> list[dict[str, Any]]:
+    safety = safety or SafetyCrawlPolicy()
     groups: dict[tuple[str, ...], list[dict[str, str]]] = defaultdict(list)
+    completed_units = 0
     vin_order: dict[str, int] = {}
     for record in records:
         vin_order.setdefault(normalize(record["VIN"]), len(vin_order))
@@ -2421,6 +1413,9 @@ def run_part_type_groups(
                 result.update({"Catalog Part": part, "Category Parts": json.dumps(parts)})
                 rows.append(decorate(result, category, categories))
                 checkpoint(rows)
+                safety.random_delay()
+                completed_units += 1
+                safety.pause(completed_units)
         if rows:
             checkpoint(rows)
     return results
@@ -2445,6 +1440,12 @@ def main() -> int:
         choices=("vin_oem", "vin_partslink_scenario", "vin_part_type_scenario", "vin_oem_vendors"),
         default="vin_oem",
     )
+    parser.add_argument("--safety-crawl", action="store_true", help="Use conservative timing and pause checkpoints")
+    parser.add_argument("--safety-min", type=float, default=3.0)
+    parser.add_argument("--safety-max", type=float, default=8.0)
+    parser.add_argument("--pause-after", type=int, default=100)
+    parser.add_argument("--pause-seconds", type=int, default=300)
+    parser.add_argument("--failure-limit", type=int, default=3)
     args = parser.parse_args()
 
     username = os.getenv("CCC_USERNAME")
@@ -2501,6 +1502,14 @@ def main() -> int:
         return 0
 
     AUTH_STATE.parent.mkdir(parents=True, exist_ok=True)
+    safety = SafetyCrawlPolicy(
+        enabled=args.safety_crawl,
+        minimum_seconds=max(0.0, args.safety_min),
+        maximum_seconds=max(args.safety_min, args.safety_max),
+        pause_after=max(1, args.pause_after),
+        pause_seconds=max(60, args.pause_seconds),
+        failure_limit=max(1, args.failure_limit),
+    )
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=not args.headed)
         context_options: dict[str, Any] = {}
@@ -2515,9 +1524,11 @@ def main() -> int:
             context.storage_state(path=str(AUTH_STATE))
             crawler.open_workfiles()
             if part_type_mode:
-                results = run_part_type_groups(crawler, records, results, args.output, args.description)
+                results = run_part_type_groups(crawler, records, results, args.output, args.description, safety)
             elif vendor_mode:
-                results = run_vendor_mode(crawler, records, results, args.output, args.vendor_match)
+                results = run_vendor_mode(crawler, records, results, args.output, args.vendor_match, safety)
+            consecutive_safety_failures = 0
+            completed_safety_units = 0
             for group_number, (key, indexes) in enumerate(pending_groups.items(), start=1):
                 first_index = indexes[0]
                 log.info(
@@ -2532,6 +1543,17 @@ def main() -> int:
                 if not part_type_mode and not vendor_mode:
                     save_results(args.output, [row for row in result_slots if row is not None])
                 log.info("Saved progress to %s", args.output)
+                status = str(result.get("Status") or "")
+                if should_retry_row_status(status):
+                    consecutive_safety_failures += 1
+                else:
+                    consecutive_safety_failures = 0
+                if safety.enabled and consecutive_safety_failures >= safety.failure_limit:
+                    log.warning("Safety Crawl stopped after %d consecutive retryable failures", consecutive_safety_failures)
+                    break
+                completed_safety_units += 1
+                safety.random_delay()
+                safety.pause(completed_safety_units)
         except Exception as error:
             log.exception("Crawler stopped before completing all rows: %s", error)
             try:
